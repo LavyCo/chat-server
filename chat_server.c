@@ -6,6 +6,7 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/epoll.h>
+#include <signal.h>
 
 
 #define SOCKET_PATH "/tmp/chat.sock"
@@ -15,10 +16,18 @@
 #define USERNAME_SIZE 32
 #define MAX_EVENTS (MAX_CLIENTS + 1)
 
+static volatile sig_atomic_t running = 1;
+
+static void handle_signal(int sig)
+{
+    running = 0;
+}
+
 struct client
 {
     int fd;
     char username[USERNAME_SIZE];
+    int registered;
 };
 
 
@@ -106,6 +115,7 @@ static int register_client(struct client *c)
     }
 
     c->username[bytes_read] = '\0';
+    c->registered = 1;
 
     printf("Registered user: %s\n", c->username);
 
@@ -117,6 +127,7 @@ static void init_clients(struct client clients[])
     {
         clients[i].fd = -1;
         clients[i].username[0] = '\0';
+        clients[i].registered = 0;
     }
 }
 static int add_client(struct client clients[], int client_fd)
@@ -139,15 +150,14 @@ static int add_client(struct client clients[], int client_fd)
 }
 static void remove_client(struct client *c)
 {
-    
     if (c->fd != -1)
     {
         close(c->fd);
 
         c->fd = -1;
         c->username[0] = '\0';
+        c->registered = 0;
     }
-
 }
 static int create_epoll(void)
 {
@@ -180,6 +190,7 @@ static int add_to_epoll(int epoll_fd, int fd)
     return 0;
 }
 static void handle_new_connection(int server_fd,
+                                  int epoll_fd,
                                   struct client clients[])
 {
     int client_fd;
@@ -205,19 +216,112 @@ static void handle_new_connection(int server_fd,
 
     printf("Client added at index %d\n", client_index);
 
-    if (register_client(&clients[client_index]) == -1)
+    if (add_to_epoll(epoll_fd, client_fd) == -1)
     {
         remove_client(&clients[client_index]);
         return;
     }
 
-    printf("Stored client: fd = %d, username = %s\n",
-           clients[client_index].fd,
-           clients[client_index].username);
+    printf("Client socket added to epoll: fd = %d\n",
+           client_fd);
+}
+static int find_client(struct client clients[], int fd)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (clients[i].fd == fd)
+        {
+            return i;
+        }
+    }
 
-    remove_client(&clients[client_index]);
+    return -1;
+}
+static void broadcast_message(struct client clients[],
+                              int sender_fd,
+                              const char *message);
+static int receive_client_message(struct client *c,
+                                  struct client clients[])
+{
+    char buffer[BUFFER_SIZE];
+    ssize_t bytes_read;
 
-    printf("Client removed: index = %d\n", client_index);
+    bytes_read = read(c->fd, buffer,
+                      sizeof(buffer) - 1);
+
+    if (bytes_read == -1)
+    {
+        perror("read");
+        return -1;
+    }
+
+    if (bytes_read == 0)
+    {
+        printf("Client disconnected: %s\n",
+               c->username);
+
+        return -1;
+    }
+
+    buffer[bytes_read] = '\0';
+
+    printf("%s: %s\n", c->username, buffer);
+    char message[USERNAME_SIZE + BUFFER_SIZE + 4];
+
+    snprintf(message, sizeof(message), "%s: %s",
+            c->username, buffer);
+
+    broadcast_message(clients, c->fd, message);
+    
+
+
+    return 0;
+}
+static void handle_client_event(int fd,
+                                struct client clients[])
+{
+    int index;
+    char message[USERNAME_SIZE + 64];
+
+    index = find_client(clients, fd);
+
+    if (index == -1)
+    {
+        return;
+    }
+
+    if (clients[index].registered == 0)
+    {
+        if (register_client(&clients[index]) == -1)
+        {
+            remove_client(&clients[index]);
+            return;
+        }
+
+        printf("Stored client: fd = %d, username = %s\n",
+               clients[index].fd,
+               clients[index].username);
+
+        snprintf(message, sizeof(message),
+                 "[SERVER] %s joined the chat\n",
+                 clients[index].username);
+
+        broadcast_message(clients, fd, message);
+    }
+    else
+    {
+        if (receive_client_message(&clients[index],
+                                   clients) == -1)
+        {
+            snprintf(message, sizeof(message),
+                     "[SERVER] %s left the chat\n",
+                     clients[index].username);
+
+            broadcast_message(clients, fd, message);
+
+            remove_client(&clients[index]);
+        }
+    }
 }
 static void run_server(int server_fd, int epoll_fd,
                        struct client clients[])
@@ -225,12 +329,12 @@ static void run_server(int server_fd, int epoll_fd,
     struct epoll_event events[MAX_EVENTS];
     int ready;
 
-    while (1)
-    {
-        printf("Waiting for events...\n");
+    printf("Waiting for events...\n");
 
+    while (running)
+    {
         ready = epoll_wait(epoll_fd, events,
-                           MAX_EVENTS, -1);
+                        MAX_EVENTS, 1000);
 
         if (ready == -1)
         {
@@ -247,7 +351,32 @@ static void run_server(int server_fd, int epoll_fd,
         {
             if (events[i].data.fd == server_fd)
             {
-                handle_new_connection(server_fd, clients);
+                handle_new_connection(server_fd,
+                                    epoll_fd, clients);
+            }
+            else
+            {
+                handle_client_event(events[i].data.fd,
+                                    clients);
+            }
+        }
+    }
+}
+static void broadcast_message(struct client clients[],
+                              int sender_fd,
+                              const char *message)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (clients[i].fd != -1 &&
+            clients[i].fd != sender_fd &&
+            clients[i].username[0] != '\0')
+        {
+            if (send(clients[i].fd, message,
+                     strlen(message),
+                     MSG_NOSIGNAL) == -1)
+            {
+                perror("send");
             }
         }
     }
@@ -261,6 +390,8 @@ int main(void)
     struct client clients[MAX_CLIENTS];
 
     init_clients(clients);
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
 
     server_fd = create_server_socket();
 
@@ -308,9 +439,18 @@ int main(void)
     printf("Server socket added to epoll\n");
     run_server(server_fd, epoll_fd, clients);
 
+    printf("\nShutting down server...\n");
+
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        remove_client(&clients[i]);
+    }
+
     close(epoll_fd);
     close(server_fd);
     unlink(SOCKET_PATH);
+
+    printf("Server cleanup completed\n");
 
     return EXIT_SUCCESS;
 }
