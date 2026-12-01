@@ -5,18 +5,22 @@
 #include <sys/un.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/epoll.h>
+
 
 #define SOCKET_PATH "/tmp/chat.sock"
 #define BACKLOG 5
 #define BUFFER_SIZE 256
 #define MAX_CLIENTS 5
 #define USERNAME_SIZE 32
+#define MAX_EVENTS (MAX_CLIENTS + 1)
 
 struct client
 {
     int fd;
     char username[USERNAME_SIZE];
 };
+
 
 static int create_server_socket(void)
 {
@@ -117,25 +121,144 @@ static void init_clients(struct client clients[])
 }
 static int add_client(struct client clients[], int client_fd)
 {
+    int index = -1;
+
+
     for (int i = 0; i < MAX_CLIENTS; i++)
     {
         if (clients[i].fd == -1)
         {
             clients[i].fd = client_fd;
-            return i;
+            index = i;
+            break;
         }
     }
 
-    return -1;
+
+    return index;
+}
+static void remove_client(struct client *c)
+{
+    
+    if (c->fd != -1)
+    {
+        close(c->fd);
+
+        c->fd = -1;
+        c->username[0] = '\0';
+    }
+
+}
+static int create_epoll(void)
+{
+    int epoll_fd;
+
+    epoll_fd = epoll_create1(0);
+
+    if (epoll_fd == -1)
+    {
+        perror("epoll_create1");
+        return -1;
+    }
+
+    return epoll_fd;
+}
+static int add_to_epoll(int epoll_fd, int fd)
+{
+    struct epoll_event event = {0};
+
+    event.events = EPOLLIN;
+    event.data.fd = fd;
+
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD,
+                  fd, &event) == -1)
+    {
+        perror("epoll_ctl");
+        return -1;
+    }
+
+    return 0;
+}
+static void handle_new_connection(int server_fd,
+                                  struct client clients[])
+{
+    int client_fd;
+    int client_index;
+
+    client_fd = accept_client(server_fd);
+
+    if (client_fd == -1)
+    {
+        return;
+    }
+
+    printf("Client connected: fd = %d\n", client_fd);
+
+    client_index = add_client(clients, client_fd);
+
+    if (client_index == -1)
+    {
+        printf("Server is full\n");
+        close(client_fd);
+        return;
+    }
+
+    printf("Client added at index %d\n", client_index);
+
+    if (register_client(&clients[client_index]) == -1)
+    {
+        remove_client(&clients[client_index]);
+        return;
+    }
+
+    printf("Stored client: fd = %d, username = %s\n",
+           clients[client_index].fd,
+           clients[client_index].username);
+
+    remove_client(&clients[client_index]);
+
+    printf("Client removed: index = %d\n", client_index);
+}
+static void run_server(int server_fd, int epoll_fd,
+                       struct client clients[])
+{
+    struct epoll_event events[MAX_EVENTS];
+    int ready;
+
+    while (1)
+    {
+        printf("Waiting for events...\n");
+
+        ready = epoll_wait(epoll_fd, events,
+                           MAX_EVENTS, -1);
+
+        if (ready == -1)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            perror("epoll_wait");
+            break;
+        }
+
+        for (int i = 0; i < ready; i++)
+        {
+            if (events[i].data.fd == server_fd)
+            {
+                handle_new_connection(server_fd, clients);
+            }
+        }
+    }
 }
 
 int main(void)
 {
     int server_fd;
-    int client_fd;
+    int epoll_fd;
 
     struct client clients[MAX_CLIENTS];
-    int client_index;
 
     init_clients(clients);
 
@@ -163,53 +286,30 @@ int main(void)
     }
 
     printf("Server is listening...\n");
-    printf("Waiting for a client...\n");
+    epoll_fd = create_epoll();
 
-    client_fd = accept_client(server_fd);
-
-    if (client_fd == -1)
+    if (epoll_fd == -1)
     {
         close(server_fd);
         unlink(SOCKET_PATH);
         return EXIT_FAILURE;
     }
 
-    printf("Client connected: fd = %d\n", client_fd);
-    
-    client_index = add_client(clients, client_fd);
+    printf("Epoll created: fd = %d\n", epoll_fd);
 
-    if (client_index == -1)
+    if (add_to_epoll(epoll_fd, server_fd) == -1)
     {
-        printf("Server is full\n");
-
-        close(client_fd);
+        close(epoll_fd);
         close(server_fd);
         unlink(SOCKET_PATH);
-
         return EXIT_FAILURE;
     }
 
-    printf("Client added at index %d\n", client_index);
+    printf("Server socket added to epoll\n");
+    run_server(server_fd, epoll_fd, clients);
 
-    
-    if (register_client(&clients[client_index]) == -1)
-    {
-        close(client_fd);
-        close(server_fd);
-        unlink(SOCKET_PATH);
-
-        return EXIT_FAILURE;
-    }
-    printf("Stored client: fd = %d, username = %s\n",
-       clients[client_index].fd,
-       clients[client_index].username);
-       
-
-    close(client_fd);
-
-
+    close(epoll_fd);
     close(server_fd);
-
     unlink(SOCKET_PATH);
 
     return EXIT_SUCCESS;
